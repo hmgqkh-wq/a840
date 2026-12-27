@@ -1,0 +1,167 @@
+name: Build Turnip A840v2 (APEX)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mesa_commit:
+        description: "Optional full 40-character Mesa commit; blank builds current Mesa main"
+        required: false
+        type: string
+        default: ""
+      profiled_autotune:
+        description: "Enable A840v2-only PROFILED GMEM/SYSMEM autotuning (explicit overrides remain respected)"
+        required: true
+        type: boolean
+        default: true
+      include_ir3_experiment:
+        description: "Include the A840v2-only IR3 1/4-cycle experiment gate (runtime remains OFF by default)"
+        required: true
+        type: boolean
+        default: true
+      a840v2_64k_shared_memory:
+        description: "Experimental: raise compute shared memory to 64 KiB on A840v2 only (default remains conservative 32 KiB)"
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: a840v2-turnip-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-a840v2:
+    name: Android arm64-v8a / KGSL / A8xx
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: Checkout build recipe
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Validate inputs
+        env:
+          MESA_COMMIT: ${{ inputs.mesa_commit }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$MESA_COMMIT" && ! "$MESA_COMMIT" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            echo "::error::mesa_commit must be exactly 40 hexadecimal characters"
+            exit 1
+          fi
+          python3 -m unittest discover -s tests -v
+          python3 -m py_compile \
+            patches/a825_entry.py \
+            patches/a8xx_no_double_threadsize.py \
+            patches/a850.py \
+            patches/one/malu.py \
+            patches/apex/a840_profiled_autotune.py \
+            patches/apex/a840v2_ir3_profile.py \
+            patches/apex/a840v2_ir3_delays.py \
+            patches/apex/a840v2_shared_mem_64k.py \
+            patches/apex/a840v2_ra_tuning.py \
+            patches/apex/verify_a840v2_source.py
+
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          { grep -rl packages.microsoft.com /etc/apt/sources.list.d/ 2>/dev/null || true; } | xargs -r sudo rm -f
+          bash .github/scripts/apt_sources_repair.sh
+          sudo apt-get update
+          sudo apt-get install -y \
+            ninja-build patchelf unzip flex bison git perl python3-pip \
+            glslang-tools curl zip patch ccache pkg-config file binutils
+          python3 -m pip install --break-system-packages meson==1.12.1 mako
+          meson --version
+          ninja --version
+
+      - name: Build A840v2 Turnip
+        id: build
+        env:
+          BUILD_VERSION: ${{ github.run_number }}
+          MESA_COMMIT: ${{ inputs.mesa_commit }}
+          EXTRA_PATCH: patches/a8xx_gen8.patch
+          PATCH_STRICT: "1"
+          REQUIRE_A840V2: "1"
+          BUILD_SUFFIX: A840v2-APEX
+          META_NAME: Mesa Turnip A840v2 APEX
+          META_DESC: A840v2 three-slice KGSL build. A8xx Gen8 patch stack, strict patch validation, optional profiled GMEM/SYSMEM autotuning, opt-in IR3 dependency-window experiment, and opt-in IR3 register-allocation occupancy diagnostics.
+          PROFILED_AUTOTUNE: ${{ inputs.profiled_autotune }}
+          INCLUDE_IR3_EXPERIMENT: ${{ inputs.include_ir3_experiment }}
+          A840V2_64K_SHARED_MEMORY: ${{ inputs.a840v2_64k_shared_memory }}
+        run: |
+          set -euo pipefail
+          scripts=(
+            patches/a825_entry.py
+            patches/a8xx_no_double_threadsize.py
+            patches/a850.py
+            patches/one/malu.py
+          )
+          if [[ "$PROFILED_AUTOTUNE" == "true" ]]; then
+            scripts+=(patches/apex/a840_profiled_autotune.py)
+          fi
+          # The KGSL ID belongs to the hardware profile and is always registered.
+          scripts+=(patches/apex/a840v2_ir3_profile.py)
+          if [[ "$INCLUDE_IR3_EXPERIMENT" == "true" ]]; then
+            scripts+=(patches/apex/a840v2_ir3_delays.py)
+          fi
+          # Adds A840v2-only register-occupancy A/B control and compiler diagnostics.
+          # Runtime policy is unchanged unless IR3_A840V2_RA_TARGET_WAVES is set.
+          scripts+=(patches/apex/a840v2_ra_tuning.py)
+          if [[ "$A840V2_64K_SHARED_MEMORY" == "true" ]]; then
+            scripts+=(patches/apex/a840v2_shared_mem_64k.py)
+          fi
+          export EXTRA_SCRIPT="$(IFS=:; echo "${scripts[*]}")"
+          chmod +x build_turnip.sh
+          ./build_turnip.sh 2>&1 | tee build-a840v2.log
+
+          zip_path="$(find turnip_workdir -maxdepth 1 -type f -name 'mesa-turnip-main-A840v2-APEX-V*.zip' -print | sort -V | tail -n 1)"
+          if [[ -z "$zip_path" ]]; then
+            echo "::error::Turnip driver ZIP was not created"
+            exit 1
+          fi
+          unzip -tq "$zip_path"
+          rm -rf driver-zip-check
+          mkdir driver-zip-check
+          unzip -q "$zip_path" -d driver-zip-check
+          test -s driver-zip-check/libvulkan_freedreno.so
+          readelf -h driver-zip-check/libvulkan_freedreno.so | grep -Eq 'Machine:.*AArch64'
+
+          mesa_sha="$(git -C turnip_workdir/mesa rev-parse HEAD)"
+          {
+            echo "Artifact: $zip_path"
+            echo "Mesa commit: $mesa_sha"
+            echo "Build run: $GITHUB_RUN_NUMBER"
+            echo "Target: Android arm64-v8a / KGSL / A840v2"
+            echo "A840v2 source profile: verified by verify_a840v2_source.py"
+            echo "A840v2 64 KiB shared memory option: $A840V2_64K_SHARED_MEMORY (default false; A840v2-only)"
+            echo "IR3 1/4-cycle experiment: compiled behind an opt-in runtime debug variable; defaults remain conservative 3/6"
+            echo "IR3 A840v2 RA occupancy override: compiled but OFF unless IR3_A840V2_RA_TARGET_WAVES is set"
+            echo "IR3 A840v2 RA stats: OFF unless IR3_A840V2_RA_STATS=1"
+          } | tee A840v2-build-summary.txt
+          echo "zip_path=$zip_path" >> "$GITHUB_OUTPUT"
+
+      - name: Upload driver artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: Turnip-A840v2-APEX-${{ github.run_number }}
+          path: |
+            ${{ steps.build.outputs.zip_path }}
+            A840v2-build-summary.txt
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: Turnip-A840v2-build-log-${{ github.run_number }}
+          path: build-a840v2.log
+          if-no-files-found: ignore
+          retention-days: 14
