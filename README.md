@@ -13,20 +13,6 @@
 
 ---
 
-## Dedicated A840v2 APEX build
-
-This fork includes a separate Android `arm64-v8a` / KGSL build for the three-slice Adreno A840v2. It is separate from the general A8xx combined workflow so device-specific experiments do not silently change other A8xx GPUs.
-
-- Run `.github/workflows/build-a840v2.yml` from the GitHub Actions tab (`workflow_dispatch`).
-- The first-run defaults keep compute shared memory at 32 KiB, enable the A840v2-only profiled GMEM/SYSMEM policy, and include the IR3 experiment behind a runtime-off gate.
-- The optional 64 KiB shared-memory experiment is scoped only to chip ID `0xffff44050A31` and is disabled by default.
-- The workflow verifies the source profile and the final AArch64 driver ZIP before publishing the artifact.
-- An A840v2-only IR3 register-allocation A/B control and shader-pressure diagnostics are compiled in, but remain off unless explicitly enabled at runtime.
-
-Phone upload and build instructions: [راهنمای شروع سریع A840v2](START_HERE_FA.md). Technical details and validation limits: [APEX A840v2 notes](docs/APEX_A840V2.md).
-
----
-
 ## What Is This?
 
 [Turnip](https://docs.mesa3d.org/drivers/freedreno.html) is the open-source Mesa Vulkan driver for Qualcomm Adreno GPUs — developed as part of the [Mesa](https://gitlab.freedesktop.org/mesa/mesa) project and maintained by the Freedreno community. Unlike the proprietary Qualcomm driver, Turnip is fully open-source and often ships fixes and feature support ahead of official Qualcomm releases.
@@ -112,16 +98,6 @@ Targets Adreno 800-series (Snapdragon 8 Elite series — A810, A812, A825, A829,
 | [`a8xx-winnative/0001`](patches/a8xx-winnative/0001-tu-Emulate-VK_EXT_mesh_shader-with-compute.patch), [`0002`](patches/a8xx-winnative/0002-tu-ir3-Support-a-required-subgroup-size-of-half-a-wa.patch) — *DirectX 12 Ultimate: mesh shaders + wave32* | Turnip has no `VK_EXT_mesh_shader`, so VKD3D-Proton can't offer DX12 mesh shaders, and it rejects `WaveSize(32)` shaders on A8xx's 64-wide waves. Games that need them (FINAL FANTASY VII REBIRTH, Alan Wake 2) render wrong or not at all. Task and mesh shaders run as compute into a ring that a generated vertex shader draws; render passes with mesh draws use sysmem. (Upstream it would also switch on for A7xx; this repo builds it into the A8xx driver only.) A required subgroup size of 32 works on A8xx (each half-wave is a subgroup). From Max (MaxsTechReview) in [WinNative-Emu/Drivers](https://github.com/WinNative-Emu/Drivers). |
 | [`a8xx-winnative/0003`](patches/a8xx-winnative/0003-ir3-Sanitize-cube-map-directions-on-A8XX.patch), [`0004`](patches/a8xx-winnative/0004-tu-Invalidate-bindless-descriptors-through-the-A8XX-.patch), [`0005`](patches/a8xx-winnative/0005-tu-kgsl-Fetch-A8XX-command-streams-through-a-virtual.patch) — *A8xx GPU hangs* | Three Adreno 8xx hangs found in FINAL FANTASY VII REBIRTH: a cube-map lookup with an empty direction, stale bindless descriptors, and freeing command memory. Each fix only takes effect on Adreno 8xx; older GPUs are unchanged. Max's IB cache (0006) is left out: it broke the Linux driver on some Adreno 840s. From Max, as above. |
 | [`a8xx-dd/0006`](patches/a8xx-dd/0006-ir3-shuffle-broadcast.patch) — *from DroidDeck's Turnip* | A fix from [Droid-Deck/Drivers](https://github.com/Droid-Deck/Drivers) (Nikolay Nadorichev, maxjivi05): subgroup shuffles with a broadcast index no longer loop once per invocation. Their second fix (descriptor sets stay aligned after `vkResetDescriptorPool`, invisible UI in Detroit: Become Human) was dropped on 2026-11-20 because Mesa fixes the same bug since [`cd38201`](https://gitlab.freedesktop.org/mesa/mesa/-/commit/cd38201df6d9139ceeeb02e2fd0edd873de4ea10) (Danylo Piliaiev, MR 46498), so every driver has it. See [SOURCE](patches/a8xx-dd/SOURCE). |
-
-### APEX A840v2 experimental tuning
-
-This fork has two A840v2-scoped experiments for the three-slice KGSL chip ID `0x44050a31`:
-
-- `tu_autotune.cc` selects Turnip's existing `PROFILED` GMEM/SYSMEM autotuner when neither `TU_AUTOTUNE_ALGO` nor the `drirc` setting is supplied. It samples GPU-timestamp render-pass durations and updates the renderer-mode choice distribution. Explicit overrides and all other GPU IDs remain unchanged.
-- Adds an **opt-in** A840v2 IR3 dependency-window experiment using the existing Gen8 helper values (ALU→ALU 1 cycle; ALU→non-ALU 4 cycles). The default remains the established 3/6-cycle policy because the faster values have not been validated on A840v2 hardware. Enable only for controlled A/B testing with `IR3_A840V2_EXPERIMENTAL_DELAYS=1`; unset it to return to the default.
-- Adds an **opt-in** IR3 register-allocation A/B control. `IR3_A840V2_RA_TARGET_WAVES` can lower (never raise) Mesa's computed occupancy target for the A840v2 only, trading some latency hiding for a larger register budget where that may reduce spilling. Compute shaders using control barriers are excluded. `IR3_A840V2_RA_STATS=1` logs decisions; both controls are cached once at driver-process startup and are OFF by default.
-
-Neither experiment is presented as a measured FPS win. The IR3 change needs shader-correctness testing and an on-device A/B run; the profiled autotuner can increase FPS variance. APEX deliberately leaves the Banners 32→64 KiB shared-memory policy untouched pending A840v2 device-side conformance results. See [`docs/APEX_A840V2.md`](docs/APEX_A840V2.md).
 
 Tips: `TU_DEBUG=sysmem` if an A830 looks glitchy; `TU_DEBUG=deck_emu` if a game won't start. **Use at your own risk.**
 
@@ -245,3 +221,7 @@ Also thanks to anyone I forgot and not listed — the Android GPU community is f
 ## Community
 
 Join our Discord: https://discord.gg/n8S4G2WZQ4
+
+### Adreno 840v2 — pinned Android build
+
+This project also includes a dedicated **Build Turnip A840v2 (NDK r29)** GitHub Actions workflow. It uses the bundled Mesa source snapshot recorded in `mesa_hash.txt`, builds only the A8xx recipe, and verifies the 3-slice Adreno 840 profile (`0xffff44050A31`) before packaging. See [`A840V2-BUILD-FA.md`](A840V2-BUILD-FA.md).

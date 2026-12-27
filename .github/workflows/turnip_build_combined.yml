@@ -139,8 +139,8 @@ jobs:
           - variant: a8xx
             suffix: "-A8xx"
             extra_patch: "patches/a8xx_gen8.patch"
-            extra_script: "patches/a825_entry.py:patches/a8xx_shared_mem.py:patches/a8xx_no_double_threadsize.py:patches/a850.py:patches/one/malu.py:patches/apex/a840_profiled_autotune.py:patches/apex/a840v2_ir3_delays.py"
-            meta_desc: "A8xx experimental Turnip. A840v2-only opt-in IR3 dependency-window experiment (1/4-cycle candidate; conservative 3/6-cycle defaults remain active), plus profiled GMEM/SYSMEM tuning and the gen8 stack. KGSL build."
+            extra_script: "patches/a825_entry.py:patches/a8xx_shared_mem.py:patches/a8xx_no_double_threadsize.py:patches/a850.py:patches/one/malu.py"
+            meta_desc: "A8xx experimental Turnip driver for Snapdragon 8 Elite (A850/A840/A830/A829/A825/A812/A810). whitebelyash turnip/gen8 A8xx stack on top of Mesa main (matches tu_v29 / StevenMXZ v33). KGSL build."
           - variant: 710-720-test
             suffix: "-710-720-Test"
             extra_patch: "patches/710-720/01-u_gralloc-always-use-ubwc-detection.patch"
@@ -163,9 +163,6 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Test A840v2 IR3 patch gate
-        run: python3 -m unittest discover -s tests -v
-
       - name: Install Dependencies
         run: |
           # The runner image lists Microsoft's apt repository; nothing here installs from it, and its
@@ -174,7 +171,7 @@ jobs:
           # Empty Ubuntu sources on some new ubuntu-26.04 runners (actions/runner-images#15501).
           bash .github/scripts/apt_sources_repair.sh
           sudo apt-get update || { sleep 15; sudo apt-get update; }
-          sudo apt-get install -y ninja-build patchelf unzip flex bison git perl python3-pip glslang-tools curl zip patch
+          sudo apt-get install -y ninja-build patchelf unzip flex bison git perl python3-pip glslang-tools curl zip patch ccache
           pip3 install --break-system-packages meson==1.12.1 mako
 
       - name: Build
