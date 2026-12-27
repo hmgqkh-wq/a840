@@ -77,7 +77,7 @@ jobs:
           export SKIP_SOURCE_DOWNLOAD=1
           export EXTRA_PATCH="patches/a8xx_gen8.patch"
           export EXTRA_SCRIPT="patches/a8xx_no_double_threadsize.py:patches/a840v2_profile.py"
-          ./build_turnip.sh
+          bash ./build_turnip.sh
 
       - name: Upload driver ZIP
         uses: actions/upload-artifact@v4
