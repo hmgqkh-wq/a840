@@ -3,7 +3,7 @@
 green='\033[0;32m'
 red='\033[0;31m'
 nocolor='\033[0m'
-deps="git meson ninja patchelf unzip curl pip flex bison zip glslang glslangValidator"
+deps="git meson ninja patchelf unzip curl flex bison zip glslangValidator ccache"
 workdir="$(pwd)/turnip_workdir"
 ndkver="android-ndk-r29"
 ndk="$workdir/$ndkver/toolchains/llvm/prebuilt/linux-x86_64/bin"
@@ -34,7 +34,7 @@ check_deps(){
 	fi
 
 	echo "Installing python Mako dependency..."
-	pip install mako &> /dev/null || true
+	python3 -m pip install --user mako &> /dev/null || true
 }
 
 prepare_workdir(){
@@ -72,6 +72,10 @@ build_lib_for_android(){
 	sed -i 's/, hnd->handle/, (void \*)hnd->handle/g' src/util/u_gralloc/u_gralloc_fallback.c || true
 	sed -i -E 's/([a-z_]+)->handle->/((const native_handle_t *)\1->handle)->/g' src/vulkan/runtime/vk_android.c || true
 
+	[ -x "$ndk/clang" ] || { echo "NDK r29 clang not found: $ndk/clang" >&2; exit 1; }
+	[ -x "$ndk/clang++" ] || { echo "NDK r29 clang++ not found: $ndk/clang++" >&2; exit 1; }
+	command -v ccache >/dev/null 2>&1 || { echo "ccache is required but missing" >&2; exit 1; }
+
 	mkdir -p "$workdir/bin"
 	ln -sf "$ndk/clang" "$workdir/bin/cc"
 	ln -sf "$ndk/clang++" "$workdir/bin/c++"
@@ -87,14 +91,15 @@ build_lib_for_android(){
 	export CFLAGS="-D__ANDROID__ -O3 -fno-plt -flto=thin -Wno-error -Wno-deprecated-declarations -Wno-incompatible-pointer-types-discards-qualifiers -Wno-incompatible-pointer-types"
 	export CXXFLAGS="-D__ANDROID__ -O3 -fno-plt -flto=thin -Wno-error -Wno-deprecated-declarations -Wno-incompatible-pointer-types-discards-qualifiers -Wno-incompatible-pointer-types"
 
-	GITHASH=$(git rev-parse --short HEAD)
+	GITHASH="${MESA_SOURCE_HASH:-$(git rev-parse --short HEAD)}"
+	GITHASH="${GITHASH:0:7}"
 
 	echo "Generating build files..."
 	cat <<EOF >"android-aarch64.txt"
 [binaries]
 ar = '$ndk/llvm-ar'
-c = ['ccache', '$ndk/aarch64-linux-android$sdkver-clang']
-cpp = ['ccache', '$ndk/aarch64-linux-android$sdkver-clang++', '-fno-exceptions', '-fno-unwind-tables', '-fno-asynchronous-unwind-tables', '--start-no-unused-arguments', '-static-libstdc++', '--end-no-unused-arguments']
+c = ['ccache', '$ndk/clang', '--target=aarch64-linux-android$sdkver']
+cpp = ['ccache', '$ndk/clang++', '--target=aarch64-linux-android$sdkver', '-fno-exceptions', '-fno-unwind-tables', '-fno-asynchronous-unwind-tables', '--start-no-unused-arguments', '-static-libstdc++', '--end-no-unused-arguments']
 c_ld = '$ndk/ld.lld'
 cpp_ld = '$ndk/ld.lld'
 strip = '$ndk/llvm-strip'

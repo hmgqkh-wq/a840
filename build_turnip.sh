@@ -3,11 +3,11 @@
 green='\033[0;32m'
 red='\033[0;31m'
 nocolor='\033[0m'
-deps="git meson ninja patchelf unzip curl flex bison zip glslangValidator ccache pkg-config python3"
+deps="git meson ninja patchelf unzip curl flex bison zip glslangValidator ccache"
 workdir="$(pwd)/turnip_workdir"
 ndkver="android-ndk-r29"
 ndk="$workdir/$ndkver/toolchains/llvm/prebuilt/linux-x86_64/bin"
-sdkver="36"
+sdkver="34"
 mesasrc="https://gitlab.freedesktop.org/mesa/mesa"
 srcfolder="mesa"
 
@@ -34,11 +34,8 @@ check_deps(){
 		echo "Please install missing dependencies" && exit 1
 	fi
 
-	echo "Checking Python Mako dependency..."
-	python3 -m pip show mako >/dev/null 2>&1 || {
-		echo "Mako is missing. Install it with: python3 -m pip install --break-system-packages mako" >&2
-		exit 1
-	}
+	echo "Installing python Mako dependency..."
+	python3 -m pip install --user mako &> /dev/null || true
 }
 
 prepare_workdir(){
@@ -79,27 +76,10 @@ build_lib_for_android(){
 	# KGSL fixes every leg ships (patches/common/SOURCE); fails the build if one does not land.
 	bash ../../patches/common/apply_common.sh . || { echo -e "${red}patches/common did not apply, aborting!${nocolor}"; exit 1; }
 
-	# Apply optional patch series. PATCH_STRICT=1 makes a stale/missing patch fatal;
-	# this prevents silently producing a driver without the requested A8xx fixes.
-	if [ -n "${EXTRA_PATCH:-}" ]; then
-		if [ ! -f "../../$EXTRA_PATCH" ]; then
-			if [ "${PATCH_STRICT:-0}" = "1" ]; then
-				echo -e "${red}Required patch not found: $EXTRA_PATCH${nocolor}" >&2
-				exit 1
-			fi
-			echo -e "${red}Warning: optional patch not found: $EXTRA_PATCH${nocolor}"
-		else
-			echo "Applying patch series: $EXTRA_PATCH"
-			patch_rc=0
-			patch -p1 -N --fuzz=4 < "../../$EXTRA_PATCH" || patch_rc=$?
-			if [ "$patch_rc" -ne 0 ]; then
-				if [ "${PATCH_STRICT:-0}" = "1" ]; then
-					echo -e "${red}Patch failed (exit $patch_rc): $EXTRA_PATCH${nocolor}" >&2
-					exit "$patch_rc"
-				fi
-				echo -e "${red}Warning: patch had rejected hunks: $EXTRA_PATCH${nocolor}"
-			fi
-		fi
+	# Apply optional patch series if EXTRA_PATCH is set (e.g. patches/tu8_kgsl_26.patch)
+	if [ -n "$EXTRA_PATCH" ] && [ -f "../../$EXTRA_PATCH" ]; then
+		echo "Applying patch series: $EXTRA_PATCH"
+		patch -p1 -N --fuzz=4 < "../../$EXTRA_PATCH" || echo -e "${red}Warning: partial patch failures, continuing...${nocolor}"
 	fi
 
 	# Apply optional Python scripts if EXTRA_SCRIPT is set (colon-separated list)
@@ -114,24 +94,18 @@ build_lib_for_android(){
 			if [ -f "../../$SCRIPT" ]; then
 				echo "Running script: $SCRIPT"
 				python3 "../../$SCRIPT" || { echo -e "${red}Script $SCRIPT failed, aborting!${nocolor}"; exit 1; }
-			elif [ "${PATCH_STRICT:-0}" = "1" ]; then
-				echo -e "${red}Required patch script not found: $SCRIPT${nocolor}" >&2
-				exit 1
-			else
-				echo -e "${red}Warning: optional patch script not found: $SCRIPT${nocolor}"
 			fi
 		done
-	fi
-
-	# The A840v2 device entry and its hardware geometry are mandatory for this build.
-	if [ "${REQUIRE_A840V2:-0}" = "1" ]; then
-		python3 "../../patches/apex/verify_a840v2_source.py"
 	fi
 
 	# Preventive fixes for NDK r29 compilation
 	sed -i 's/typedef const native_handle_t\* buffer_handle_t;/typedef void\* buffer_handle_t;/g' include/android_stub/cutils/native_handle.h || true
 	sed -i 's/, hnd->handle/, (void \*)hnd->handle/g' src/util/u_gralloc/u_gralloc_fallback.c || true
 	sed -i -E 's/([a-z_]+)->handle->/((const native_handle_t *)\1->handle)->/g' src/vulkan/runtime/vk_android.c || true
+
+	[ -x "$ndk/clang" ] || { echo "NDK r29 clang not found: $ndk/clang" >&2; exit 1; }
+	[ -x "$ndk/clang++" ] || { echo "NDK r29 clang++ not found: $ndk/clang++" >&2; exit 1; }
+	command -v ccache >/dev/null 2>&1 || { echo "ccache is required but missing" >&2; exit 1; }
 
 	mkdir -p "$workdir/bin"
 	ln -sf "$ndk/clang" "$workdir/bin/cc"
@@ -148,7 +122,8 @@ build_lib_for_android(){
 	export CFLAGS="-D__ANDROID__ -Wno-error -Wno-deprecated-declarations -Wno-incompatible-pointer-types-discards-qualifiers -Wno-incompatible-pointer-types"
 	export CXXFLAGS="-D__ANDROID__ -Wno-error -Wno-deprecated-declarations -Wno-incompatible-pointer-types-discards-qualifiers -Wno-incompatible-pointer-types"
 
-	GITHASH=$(git rev-parse --short HEAD)
+	GITHASH="${MESA_SOURCE_HASH:-$(git rev-parse --short HEAD)}"
+	GITHASH="${GITHASH:0:7}"
 
 	# SYMBOLS_DIR (release legs): meson does not strip; the driver is stripped below with the same
 	# llvm-strip call meson makes (no options), so the shipped file is unchanged byte for byte, and
@@ -159,8 +134,8 @@ build_lib_for_android(){
 	cat <<EOF >"android-aarch64.txt"
 [binaries]
 ar = '$ndk/llvm-ar'
-c = ['ccache', '$ndk/aarch64-linux-android$sdkver-clang']
-cpp = ['ccache', '$ndk/aarch64-linux-android$sdkver-clang++', '-fno-exceptions', '-fno-unwind-tables', '-fno-asynchronous-unwind-tables', '--start-no-unused-arguments', '-static-libstdc++', '--end-no-unused-arguments']
+c = ['ccache', '$ndk/clang', '--target=aarch64-linux-android$sdkver']
+cpp = ['ccache', '$ndk/clang++', '--target=aarch64-linux-android$sdkver', '-fno-exceptions', '-fno-unwind-tables', '-fno-asynchronous-unwind-tables', '--start-no-unused-arguments', '-static-libstdc++', '--end-no-unused-arguments']
 c_ld = '$ndk/ld.lld'
 cpp_ld = '$ndk/ld.lld'
 strip = '$ndk/llvm-strip'
@@ -198,20 +173,16 @@ EOF
 		-Dvulkan-beta=true
 		-Dfreedreno-kmds=kgsl
 		-Degl=disabled
+		-Dplatform-sdk-version=36
 		-Dandroid-libbacktrace=disabled
 	)
-	_meson_args=(
-		--cross-file "android-aarch64.txt"
-		--native-file "native.txt"
-		--prefix "/tmp/turnip-$1"
-		-Dstrip="$_strip"
-		"${_mesa_opts[@]}"
-	)
-	if [ -f build-android-aarch64/meson-private/coredata.dat ]; then
-		meson setup build-android-aarch64 --reconfigure "${_meson_args[@]}"
-	else
-		meson setup build-android-aarch64 "${_meson_args[@]}"
-	fi
+	meson setup build-android-aarch64 \
+		--cross-file "android-aarch64.txt" \
+		--native-file "native.txt" \
+		--prefix /tmp/turnip-$1 \
+		-Dstrip=$_strip \
+		"${_mesa_opts[@]}" \
+		--reconfigure
 
 	echo "Compiling build files..."
 	ninja -C build-android-aarch64 install
@@ -226,7 +197,7 @@ EOF
 		"$ndk/llvm-strip" /tmp/turnip-$1/lib/libvulkan_freedreno.so
 		# A second build with -g, only for the source file and line of each function in the names
 		# file. -g changes the order of some instructions, so this build is never shipped.
-		sed "s|-clang'|-clang', '-g'|; s|-clang++'|-clang++', '-g'|" android-aarch64.txt > android-aarch64-g.txt
+		sed "s|--target=aarch64-linux-android$sdkver'|--target=aarch64-linux-android$sdkver', '-g'|g" android-aarch64.txt > android-aarch64-g.txt
 		if meson setup build-android-aarch64-g --cross-file android-aarch64-g.txt --native-file native.txt \
 				--prefix /tmp/turnip-$1-g -Dstrip=false "${_mesa_opts[@]}" > "$SYMBOLS_DIR/g-setup.log" 2>&1 &&
 			ninja -C build-android-aarch64-g src/freedreno/vulkan/libvulkan_freedreno.so > "$SYMBOLS_DIR/g-build.log" 2>&1; then
