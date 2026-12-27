@@ -1,0 +1,88 @@
+name: Build Turnip A840v2 (NDK r29)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-a840v2:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout project
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          set -euxo pipefail
+          sudo apt-get update
+          sudo apt-get install -y ninja-build patchelf unzip flex bison git python3-pip glslang-tools curl zip patch ccache
+          pip3 install --break-system-packages meson==1.12.1 mako
+
+      - name: Rebuild and verify pinned Mesa source archive
+        run: |
+          set -euxo pipefail
+
+          MESA_HASH="$(tr -d '[:space:]' < mesa_hash.txt)"
+          COMMIT_HASH="$(tr -d '[:space:]' < MESA_SOURCE_COMMIT.txt)"
+          [[ "$MESA_HASH" =~ ^[0-9a-f]{40}$ ]]
+          test "$MESA_HASH" = "$COMMIT_HASH"
+
+          test -s mesa-source.tar.gz.part1
+          test -s mesa-source.tar.gz.part2
+          python3 rebuild_mesa_source.py
+          gzip -t mesa-source.tar.gz
+
+          mkdir -p turnip_workdir
+          tar -xzf mesa-source.tar.gz -C turnip_workdir
+
+          MESA_DEVICE_FILE="$(find turnip_workdir -type f -path '*/src/freedreno/vulkan/tu_device.cc' -print -quit)"
+          test -n "$MESA_DEVICE_FILE"
+          MESA_DIR="${MESA_DEVICE_FILE%/src/freedreno/vulkan/tu_device.cc}"
+          test -f "$MESA_DIR/meson.build"
+          mv "$MESA_DIR" turnip_workdir/mesa
+
+          git -C turnip_workdir/mesa init -q
+          git -C turnip_workdir/mesa config user.name "A840v2 CI"
+          git -C turnip_workdir/mesa config user.email "a840v2-ci@users.noreply.github.com"
+          git -C turnip_workdir/mesa add -A
+          git -C turnip_workdir/mesa commit -qm "Mesa source snapshot ${MESA_HASH:0:12}"
+
+          test -f turnip_workdir/mesa/src/freedreno/vulkan/tu_device.cc
+          test -f patches/a8xx_gen8.patch
+          test -f patches/a8xx_no_double_threadsize.py
+          test -f patches/a840v2_profile.py
+          test -f patches/common/apply_common.sh
+
+      - name: Install Android NDK r29
+        run: |
+          set -euxo pipefail
+          curl -fL --retry 3 --retry-all-errors --retry-delay 2 \
+            "https://dl.google.com/android/repository/android-ndk-r29-linux.zip" \
+            -o turnip_workdir/android-ndk-r29-linux.zip
+          unzip -q turnip_workdir/android-ndk-r29-linux.zip -d turnip_workdir
+          NDK_BIN="turnip_workdir/android-ndk-r29/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          test -x "$NDK_BIN/clang"
+          test -x "$NDK_BIN/clang++"
+          "$NDK_BIN/clang" --version
+
+      - name: Build A840v2 Turnip
+        run: |
+          set -euxo pipefail
+          export BUILD_VERSION="${{ github.run_number }}"
+          export BUILD_SUFFIX="A840v2"
+          export MESA_SOURCE_HASH="$(tr -d '[:space:]' < mesa_hash.txt)"
+          export SKIP_SOURCE_DOWNLOAD=1
+          export EXTRA_PATCH="patches/a8xx_gen8.patch"
+          export EXTRA_SCRIPT="patches/a8xx_no_double_threadsize.py:patches/a840v2_profile.py"
+          ./build_turnip.sh
+
+      - name: Upload driver ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: Turnip-A840v2-${{ github.run_number }}
+          path: turnip_workdir/mesa-turnip-main-A840v2-V${{ github.run_number }}.zip
+          if-no-files-found: error
+          retention-days: 30
