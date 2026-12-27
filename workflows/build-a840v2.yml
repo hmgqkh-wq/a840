@@ -1,0 +1,120 @@
+name: Build Turnip A840v2 (Android ARM64)
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: turnip-a840v2-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-turnip:
+    name: Build Mesa Turnip for Android ARM64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      ANDROID_NDK_VERSION: 27.2.12479018
+      ANDROID_API_LEVEL: 28
+      BUILD_DIR: build-android-aarch64
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential git python3 python3-pip python3-setuptools \
+            python3-mako python3-yaml python3-ply python3-packaging \
+            pkg-config ninja-build bison flex gettext glslang-tools \
+            libdrm-dev libelf-dev libexpat1-dev libzstd-dev zlib1g-dev \
+            libwayland-dev wayland-protocols
+
+      - name: Install Meson
+        run: python3 -m pip install --user --break-system-packages 'meson>=1.4,<2'
+
+      - name: Install Android SDK and NDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install pinned Android NDK
+        run: sdkmanager "ndk;${ANDROID_NDK_VERSION}"
+
+      - name: Verify Mesa source tree
+        run: |
+          test -f meson.build || { echo 'ERROR: meson.build was not found at repository root.'; exit 1; }
+          test -d src/freedreno || { echo 'ERROR: src/freedreno is missing; this does not look like a complete Mesa source tree.'; exit 1; }
+          test -d src/freedreno/vulkan || { echo 'ERROR: Freedreno Vulkan (Turnip) sources are missing.'; exit 1; }
+
+      - name: Create Android ARM64 Meson cross file
+        shell: bash
+        run: |
+          NDK="$ANDROID_HOME/ndk/${ANDROID_NDK_VERSION}"
+          TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          test -x "$TOOLCHAIN/aarch64-linux-android${ANDROID_API_LEVEL}-clang"
+          mkdir -p .ci
+          cat > .ci/android-aarch64.ini <<EOF
+          [binaries]
+          c = '$TOOLCHAIN/aarch64-linux-android${ANDROID_API_LEVEL}-clang'
+          cpp = '$TOOLCHAIN/aarch64-linux-android${ANDROID_API_LEVEL}-clang++'
+          ar = '$TOOLCHAIN/llvm-ar'
+          strip = '$TOOLCHAIN/llvm-strip'
+          ranlib = '$TOOLCHAIN/llvm-ranlib'
+
+          [host_machine]
+          system = 'android'
+          cpu_family = 'aarch64'
+          cpu = 'aarch64'
+          endian = 'little'
+
+          [properties]
+          needs_exe_wrapper = true
+          EOF
+
+      - name: Configure Mesa for Turnip
+        run: |
+          export PATH="$HOME/.local/bin:$PATH"
+          meson setup "$BUILD_DIR" \
+            --cross-file .ci/android-aarch64.ini \
+            --buildtype release \
+            --strip \
+            -Dplatforms=android \
+            -Dvulkan-drivers=freedreno \
+            -Dgallium-drivers= \
+            -Degl=enabled \
+            -Dgbm=disabled \
+            -Dglx=disabled \
+            -Dlibglvnd=disabled \
+            -Dshared-glapi=enabled \
+            -Dcpp_rtti=false \
+            -Dbuild-tests=false \
+            -Dllvm=disabled
+
+      - name: Compile Turnip
+        run: ninja -C "$BUILD_DIR" -j"$(nproc)"
+
+      - name: Collect build outputs
+        if: success()
+        run: |
+          mkdir -p turnip-a840v2-artifacts
+          find "$BUILD_DIR" -type f \( -name 'libvulkan_freedreno.so' -o -name '*freedreno*.so' \) -exec cp --parents {} turnip-a840v2-artifacts/ \;
+          test -n "$(find turnip-a840v2-artifacts -type f -name '*.so' -print -quit)" || {
+            echo 'ERROR: Build completed but no Freedreno shared library was found.'
+            exit 1
+          }
+
+      - name: Upload Turnip artifacts
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: turnip-a840v2-android-arm64
+          path: turnip-a840v2-artifacts/
+          if-no-files-found: error
+          retention-days: 14
