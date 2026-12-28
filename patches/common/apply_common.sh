@@ -15,17 +15,45 @@ here="$(cd "$(dirname "$0")" && pwd)"
 a8xx=0
 case "${EXTRA_PATCH:-}" in *a8xx_gen8*) a8xx=1 ;; esac
 series=()
-if [ "$a8xx" = 1 ]; then
-	series+=("$here"/../a8xx-winnative/0*.patch)
-	[ "$(ls "$here"/../a8xx-winnative/0*.patch | wc -l)" = 5 ] \
-		|| { echo "[common] expected 5 patches in a8xx-winnative/" >&2; exit 1; }
-	# DroidDeck's shuffle fix (patches/a8xx-dd/SOURCE), after Max's series: 0006 builds on his 0002.
-	# Their 0007 (descriptor pool alignment) was dropped 2026-11-20: Mesa has the fix since cd38201df6.
-	series+=("$here"/../a8xx-dd/0*.patch)
-	[ "$(ls "$here"/../a8xx-dd/0*.patch | wc -l)" = 1 ] \
-		|| { echo "[common] expected 1 patch in a8xx-dd/" >&2; exit 1; }
+excluded=()
+if [ -n "${A840_EXCLUDE_PATCHES:-}" ]; then
+    IFS=',' read -r -a excluded <<< "$A840_EXCLUDE_PATCHES"
 fi
-echo "[common] driver: $([ "$a8xx" = 1 ] && echo "A8xx (Max's series)" || echo "A6xx/A7xx (no patches: both KGSL fixes are in Mesa)")"
+is_excluded() {
+    local wanted="$1" item
+    for item in "${excluded[@]}"; do
+        [ "$item" = "$wanted" ] && return 0
+    done
+    return 1
+}
+if [ "$a8xx" = 1 ]; then
+    all_series=("$here"/../a8xx-winnative/0*.patch "$here"/../a8xx-dd/0*.patch)
+    [ "${#all_series[@]}" = 6 ] \
+        || { echo "[common] expected exactly 6 A8xx diagnostic patches" >&2; exit 1; }
+    # Reject misspelled or unknown exclusions. Silent partial matrices are not valid experiments.
+    for item in "${excluded[@]}"; do
+        [ -n "$item" ] || continue
+        found=0
+        for p in "${all_series[@]}"; do
+            [ "$(basename "$p")" = "$item" ] && found=1
+        done
+        [ "$found" = 1 ] || { echo "[common] unknown A840_EXCLUDE_PATCHES entry: $item" >&2; exit 1; }
+    done
+    for p in "${all_series[@]}"; do
+        if is_excluded "$(basename "$p")"; then
+            echo "[common] intentionally excluding $(basename "$p")"
+        else
+            series+=("$p")
+        fi
+    done
+fi
+if [ "$a8xx" = 1 ]; then
+    echo "[common] A8xx diagnostic stack enabled; selecting ${#series[@]} of 6 family patches"
+elif [ -n "${A840_VARIANT:-}" ]; then
+    echo "[common] A840 baseline: common Mesa checks/fixes only; no A8xx family patch stack"
+else
+    echo "[common] legacy driver: no A8xx-only patches (KGSL fixes are in Mesa)"
+fi
 
 for p in ${series[@]+"${series[@]}"}; do
 	echo "[common] applying $(basename "$p")"
@@ -57,8 +85,13 @@ if [ "$a8xx" = 1 ]; then
 		|| { echo "[common] winnative/0001 (mesh shaders) did not reach tu_mesh.cc / tu_device.cc" >&2; exit 1; }
 	grep -q "tu_mesh.cc" src/freedreno/vulkan/meson.build \
 		|| { echo "[common] winnative/0001 (mesh shaders) did not reach meson.build" >&2; exit 1; }
-	grep -q "HALF_SUBGROUP_SIZE 32" src/freedreno/ir3/ir3_lower_subgroups.c \
-		|| { echo "[common] winnative/0002 (wave32 subgroups) did not reach ir3_lower_subgroups.c" >&2; exit 1; }
+	if is_excluded "0002-tu-ir3-Support-a-required-subgroup-size-of-half-a-wa.patch"; then
+		! grep -q "HALF_SUBGROUP_SIZE 32" src/freedreno/ir3/ir3_lower_subgroups.c \
+			|| { echo "[common] excluded wave32 patch unexpectedly reached ir3_lower_subgroups.c" >&2; exit 1; }
+	else
+		grep -q "HALF_SUBGROUP_SIZE 32" src/freedreno/ir3/ir3_lower_subgroups.c \
+			|| { echo "[common] winnative/0002 (wave32 subgroups) did not reach ir3_lower_subgroups.c" >&2; exit 1; }
+	fi
 	grep -q "cube_coord_hang_quirk = True" src/freedreno/common/freedreno_devices.py \
 		|| { echo "[common] winnative/0003 (cube-coord sanitize) did not reach freedreno_devices.py" >&2; exit 1; }
 	# The props field must close the props struct. With fuzz, patch once put it inside a comment
@@ -70,10 +103,20 @@ sys.exit(0 if s.count("cube_coord_hang_quirk;") == 1 and "      bool cube_coord_
 PY
 	grep -q "SP_GFX_BINDLESS_INVALIDATE" src/freedreno/vulkan/tu_cmd_buffer.h \
 		|| { echo "[common] winnative/0004 (bindless invalidate) did not reach tu_cmd_buffer.h" >&2; exit 1; }
-	grep -q "KGSL_MEMFLAGS_VBO" src/freedreno/vulkan/tu_knl_kgsl.cc \
-		|| { echo "[common] winnative/0005 (IB VBO alias) did not reach tu_knl_kgsl.cc" >&2; exit 1; }
-	grep -q "make_shuffle_mixed" src/freedreno/ir3/ir3_lower_subgroups.c \
-		|| { echo "[common] a8xx-dd/0006 (shuffle broadcast) did not reach ir3_lower_subgroups.c" >&2; exit 1; }
+	if is_excluded "0005-tu-kgsl-Fetch-A8XX-command-streams-through-a-virtual.patch"; then
+		! grep -q "kgsl_bo_create_alias\|alias_handle" src/freedreno/vulkan/tu_knl_kgsl.cc \
+			|| { echo "[common] excluded VBO-alias patch unexpectedly reached tu_knl_kgsl.cc" >&2; exit 1; }
+	else
+		grep -q "kgsl_bo_create_alias" src/freedreno/vulkan/tu_knl_kgsl.cc \
+			|| { echo "[common] winnative/0005 (IB VBO alias) did not reach tu_knl_kgsl.cc" >&2; exit 1; }
+	fi
+	if is_excluded "0006-ir3-shuffle-broadcast.patch"; then
+		! grep -q "make_shuffle_mixed" src/freedreno/ir3/ir3_lower_subgroups.c \
+			|| { echo "[common] excluded shuffle patch unexpectedly reached ir3_lower_subgroups.c" >&2; exit 1; }
+	else
+		grep -q "make_shuffle_mixed" src/freedreno/ir3/ir3_lower_subgroups.c \
+			|| { echo "[common] a8xx-dd/0006 (shuffle broadcast) did not reach ir3_lower_subgroups.c" >&2; exit 1; }
+	fi
 	# Descriptor set alignment after vkResetDescriptorPool: Mesa carries the fix since cd38201df6
 	# (MR 46498, 2026-11-19), which replaced our a8xx-dd/0007.
 	grep -q "tu_descriptor_pool_heap_init" src/freedreno/vulkan/tu_descriptor_set.cc \

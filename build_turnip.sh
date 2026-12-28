@@ -76,10 +76,17 @@ build_lib_for_android(){
 	# KGSL fixes every leg ships (patches/common/SOURCE); fails the build if one does not land.
 	bash ../../patches/common/apply_common.sh . || { echo -e "${red}patches/common did not apply, aborting!${nocolor}"; exit 1; }
 
-	# Apply optional patch series if EXTRA_PATCH is set (e.g. patches/tu8_kgsl_26.patch)
-	if [ -n "$EXTRA_PATCH" ] && [ -f "../../$EXTRA_PATCH" ]; then
+	# Apply optional patch series. Configured-but-missing or partially applied patches are fatal.
+	if [ -n "${EXTRA_PATCH:-}" ]; then
+		[ -f "../../$EXTRA_PATCH" ] || {
+			echo -e "${red}Configured EXTRA_PATCH does not exist: $EXTRA_PATCH${nocolor}" >&2
+			exit 1
+		}
 		echo "Applying patch series: $EXTRA_PATCH"
-		patch -p1 -N --fuzz=4 < "../../$EXTRA_PATCH" || echo -e "${red}Warning: partial patch failures, continuing...${nocolor}"
+		patch -p1 -N --fuzz=3 < "../../$EXTRA_PATCH" || {
+			echo -e "${red}Patch application failed or was partial: $EXTRA_PATCH. Aborting this build.${nocolor}" >&2
+			exit 1
+		}
 	fi
 
 	# Apply optional Python scripts if EXTRA_SCRIPT is set (colon-separated list)
@@ -91,11 +98,25 @@ build_lib_for_android(){
 		fi
 		IFS=':' read -ra SCRIPTS <<< "$EXTRA_SCRIPT"
 		for SCRIPT in "${SCRIPTS[@]}"; do
-			if [ -f "../../$SCRIPT" ]; then
-				echo "Running script: $SCRIPT"
-				python3 "../../$SCRIPT" || { echo -e "${red}Script $SCRIPT failed, aborting!${nocolor}"; exit 1; }
-			fi
+			[ -f "../../$SCRIPT" ] || {
+				echo -e "${red}Configured EXTRA_SCRIPT does not exist: $SCRIPT${nocolor}" >&2
+				exit 1
+			}
+			echo "Running script: $SCRIPT"
+			python3 "../../$SCRIPT" || { echo -e "${red}Script $SCRIPT failed, aborting!${nocolor}"; exit 1; }
 		done
+	fi
+
+	# Verify the selected A840 diagnostic patch set before any expensive compilation starts.
+	if [ -n "${A840_VARIANT:-}" ]; then
+		[ -f "../../patches/verify_a840_variant.py" ] || {
+			echo -e "${red}Missing patches/verify_a840_variant.py${nocolor}" >&2
+			exit 1
+		}
+		python3 "../../patches/verify_a840_variant.py" "$A840_VARIANT" || {
+			echo -e "${red}A840 variant verification failed; refusing to build.${nocolor}" >&2
+			exit 1
+		}
 	fi
 
 	# Preventive fixes for NDK r29 compilation

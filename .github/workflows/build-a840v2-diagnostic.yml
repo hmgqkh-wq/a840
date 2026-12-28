@@ -1,0 +1,102 @@
+name: A840v2 Diagnostic Matrix
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: full
+            gen8: true
+            exclude_patches: ""
+          - variant: no-shuffle
+            gen8: true
+            exclude_patches: "0006-ir3-shuffle-broadcast.patch"
+          - variant: no-subgroup
+            gen8: true
+            exclude_patches: "0002-tu-ir3-Support-a-required-subgroup-size-of-half-a-wa.patch,0006-ir3-shuffle-broadcast.patch"
+          - variant: no-vbo-alias
+            gen8: true
+            exclude_patches: "0005-tu-kgsl-Fetch-A8XX-command-streams-through-a-virtual.patch"
+          - variant: base-no-gen8
+            gen8: false
+            exclude_patches: ""
+
+    steps:
+      - name: Checkout project
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          set -euxo pipefail
+          sudo apt-get update
+          sudo apt-get install -y ninja-build patchelf unzip flex bison git python3-pip glslang-tools curl zip patch ccache
+          python3 -m pip install --break-system-packages meson==1.12.1 mako
+
+      - name: Verify and prepare pinned Mesa source
+        run: |
+          set -euxo pipefail
+          EXPECTED_COMMIT="6bdce2d3e53f35b3bed209688bffe83c0757b272"
+          EXPECTED_ARCHIVE_SHA="fd128d8bd7de88aca83ef914c581004f27774eba5a37cce20333f18204ca71d8"
+          test "$(tr -d '[:space:]' < mesa_hash.txt)" = "$EXPECTED_COMMIT"
+          test "$(tr -d '[:space:]' < MESA_SOURCE_COMMIT.txt)" = "$EXPECTED_COMMIT"
+          python3 rebuild_mesa_source.py
+          echo "$EXPECTED_ARCHIVE_SHA  mesa-source.tar.gz" | sha256sum --check --status
+          mkdir -p turnip_workdir
+          tar -xzf mesa-source.tar.gz -C turnip_workdir
+          test -d turnip_workdir/mesa-main/src/freedreno/vulkan
+          mv turnip_workdir/mesa-main turnip_workdir/mesa
+          git -C turnip_workdir/mesa init -q
+          git -C turnip_workdir/mesa config user.name "A840v2 CI"
+          git -C turnip_workdir/mesa config user.email "a840v2-ci@users.noreply.github.com"
+          git -C turnip_workdir/mesa add -A
+          git -C turnip_workdir/mesa commit -qm "Pinned Mesa source $EXPECTED_COMMIT"
+          test "$(git -C turnip_workdir/mesa rev-parse HEAD)" != ""
+
+      - name: Install Android NDK r29
+        run: |
+          set -euxo pipefail
+          curl -fL --retry 3 --retry-delay 2 "https://dl.google.com/android/repository/android-ndk-r29-linux.zip" -o turnip_workdir/android-ndk-r29-linux.zip
+          unzip -q turnip_workdir/android-ndk-r29-linux.zip -d turnip_workdir
+          test -x turnip_workdir/android-ndk-r29/toolchains/llvm/prebuilt/linux-x86_64/bin/clang
+          test -x turnip_workdir/android-ndk-r29/toolchains/llvm/prebuilt/linux-x86_64/bin/clang++
+
+      - name: Build diagnostic variant
+        env:
+          BUILD_VERSION: ${{ github.run_number }}
+          BUILD_SUFFIX: A840v2-${{ matrix.variant }}
+          MESA_SOURCE_HASH: 6bdce2d3e53f35b3bed209688bffe83c0757b272
+          SKIP_SOURCE_DOWNLOAD: "1"
+          A840_VARIANT: ${{ matrix.variant }}
+          A840_EXCLUDE_PATCHES: ${{ matrix.exclude_patches }}
+          SYMBOLS_DIR: ${{ github.workspace }}/turnip_workdir/symbols
+        run: |
+          set -euxo pipefail
+          if [ "${{ matrix.gen8 }}" = "true" ]; then
+            export EXTRA_PATCH="patches/a8xx_gen8.patch"
+            export EXTRA_SCRIPT="patches/a8xx_no_double_threadsize.py:patches/a840v2_profile.py"
+          else
+            export EXTRA_PATCH=""
+            export EXTRA_SCRIPT="patches/a840v2_profile.py"
+          fi
+          ./build_turnip.sh 2>&1 | tee turnip_workdir/build.log
+
+      - name: Upload driver and diagnostic symbols
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: A840v2-${{ matrix.variant }}-${{ github.run_number }}
+          path: |
+            turnip_workdir/mesa-turnip-main-A840v2-${{ matrix.variant }}-V${{ github.run_number }}.zip
+            turnip_workdir/symbols/
+            turnip_workdir/build.log
+          if-no-files-found: warn
+          retention-days: 30
